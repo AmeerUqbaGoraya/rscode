@@ -58,9 +58,20 @@ function useTsrs(config, plugins) {
 }
 exports.useTsrs = useTsrs;
 
+let parserWarned = false;
 function readJsonc(file) {
+	let parse;
 	try {
-		return require('jsonc-parser').parse(require('node:fs').readFileSync(file, 'utf8'), undefined, { allowTrailingComma: true }) ?? {};
+		({ parse } = require('jsonc-parser'));
+	} catch {
+		if (!parserWarned) {
+			parserWarned = true;
+			console.error('tsrs: cannot load jsonc-parser, skipping the TypeScript 7 options check');
+		}
+		return undefined;
+	}
+	try {
+		return parse(require('node:fs').readFileSync(file, 'utf8'), undefined, { allowTrailingComma: true }) ?? {};
 	} catch {
 		return undefined;
 	}
