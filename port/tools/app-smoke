@@ -31,7 +31,7 @@ for _ in $(seq 60); do
   sleep 1
 done
 case $tsserver in
-  "$electron "*) ;;
+  "$electron "*|"$(realpath "$electron") "*) ;;
   "") echo "tsserver did not start"; code=1 ;;
   *) echo "tsserver runs on ${tsserver%% *}, not the bundled Electron"; code=1 ;;
 esac
