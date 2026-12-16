@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
-// Packages RSCode.app (milestone 19): the release binary and bun in Contents/MacOS; product.json and the
+// Packages RSCode.app (milestone 19): the release binary and bun in Contents/MacOS, a trimmed Electron in
+// Contents/Frameworks that runs tsserver as Node; product.json and the
 // app files (port/tools/app-files.ts) in Contents/Resources/app;
 // Info.plist with the reference's document types and the rscode URL protocol; then codesign with the hardened
 // runtime and `spctl -a`. Run on the Studio after a release build and port/tools/build-exthost:
@@ -10,7 +11,7 @@
 //   ARCH (arm64 or x64, default the host's; for another arch first `cargo gc build --release -p app --target <triple>`)
 // Next to the app it writes the update zip and the feed entries of port/notes.md "Update feed", per platform and arch:
 //   RSCode-<display version>-darwin-<arch>.zip and darwin-<arch>-prerelease.json, and darwin-<arch>.json unless PRERELEASE=1.
-import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { buildProduct, copyAppFiles, displayVersion, rebuildNativeModule, writeFeedEntries } from './app-files.ts';
 import { vscodeSrc } from './vscode-src.ts';
@@ -55,6 +56,8 @@ writeFileSync(join(app, 'bin/code'), shellCommand, { mode: 0o755 });
 writeFileSync(join(app, 'product.json'), JSON.stringify(product, null, '\t'));
 // codesign --strict refuses a bundle with a dangling link: copyAppFiles removes them.
 const copiedEntries = await copyAppFiles(app, extensionsDir, platform, arch);
+const electron = join(contents, 'Frameworks/Electron.app');
+await copyElectron(electron);
 
 const machO = [];
 for (const line of (await Bun.$`find ${contents} -type f -print0 | xargs -0 file -F ${'\t'}`.text()).split('\n')) {
@@ -127,7 +130,7 @@ for (const icon of new Set<string>(reference.CFBundleDocumentTypes.map((type: { 
 	cpSync(join(vscodeSrc, 'resources/darwin', icon), join(contents, 'Resources', icon));
 }
 
-// Every Mach-O inside is signed first (native modules, ripgrep, bun), then the app; bun needs JIT and the
+// Every Mach-O inside is signed first (native modules, ripgrep, Electron, bun), then the app; bun needs JIT and the
 // executable memory of JavaScriptCore, and loads native modules signed by others. The hardened runtime denies the
 // microphone and the camera without the device entitlements of build/azure-pipelines/darwin/app-entitlements.plist;
 // its `com.apple.security.automation.apple-events` stays out, the port drives no other app through Apple events.
@@ -143,15 +146,35 @@ writeFileSync(entitlements, `<?xml version="1.0" encoding="UTF-8"?>
 </dict></plist>
 `);
 const binaries = machO.filter(file => file.startsWith(app));
+const electronBinaries = machO.filter(file => file.startsWith(electron)).sort((a, b) => b.length - a.length);
+const electronFrameworks = readdirSync(join(electron, 'Contents/Frameworks')).filter(name => name.endsWith('.framework')).map(name => join(electron, 'Contents/Frameworks', name));
+const helperEntitlements = join(contents, '..', '..', 'rscode-helper.entitlements');
+// build/azure-pipelines/darwin/helper-plugin-entitlements.plist, the one upstream signs its Electron helpers with.
+writeFileSync(helperEntitlements, `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>com.apple.security.cs.allow-jit</key><true/>
+<key>com.apple.security.cs.allow-unsigned-executable-memory</key><true/>
+<key>com.apple.security.cs.disable-library-validation</key><true/>
+</dict></plist>
+`);
 const timestamp = identity === '-' ? '--timestamp=none' : '--timestamp';
 // The Developer ID key sits in the login keychain, which stays locked in an ssh session (errSecInternalComponent):
 // signing with it runs as a script opened in the GUI session.
 const keychain = identity === '-' ? '' : `--keychain ${shellQuote(join(process.env.HOME!, 'Library/Keychains/login.keychain-db'))}`;
-const sign = (paths: string[], withEntitlements: boolean) =>
-	`codesign --force ${timestamp} --options runtime ${keychain} --sign ${shellQuote(identity)} ${withEntitlements ? `--entitlements ${shellQuote(entitlements)}` : ''} ${paths.map(shellQuote).join(' ')}`;
-const commands = [...(binaries.length ? [sign(binaries, false)] : []), sign([join(contents, 'MacOS/bun')], true), sign([out], true)];
+const sign = (paths: string[], entitlementsFile?: string) =>
+	`codesign --force ${timestamp} --options runtime ${keychain} --sign ${shellQuote(identity)} ${entitlementsFile ? `--entitlements ${shellQuote(entitlementsFile)}` : ''} ${paths.map(shellQuote).join(' ')}`;
+const commands = [
+	...(binaries.length ? [sign(binaries)] : []),
+	sign(electronBinaries),
+	sign(electronFrameworks),
+	sign([electron], helperEntitlements),
+	sign([join(contents, 'MacOS/bun')], entitlements),
+	sign([out], entitlements),
+];
 const signed = identity === '-' ? await Bun.$`bash -ec ${commands.join('\n')}`.nothrow() : await inGuiSession('sign', commands);
 rmSync(entitlements);
+rmSync(helperEntitlements);
 if (signed.exitCode !== 0) {
 	console.log(`codesign failed: ${signed.stderr.toString().trim()}`);
 	process.exit(1);
@@ -174,7 +197,7 @@ if (process.env.NOTARIZE === '1') {
 	}
 }
 const verify = await Bun.$`codesign --verify --deep --strict --verbose=2 ${out}`.nothrow();
-console.log(`${out}: ${binaries.length + 2} signatures as ${identity}, codesign --verify ${verify.exitCode === 0 ? 'ok' : 'failed'}`);
+console.log(`${out}: ${binaries.length + electronBinaries.length + electronFrameworks.length + 3} signatures as ${identity}, codesign --verify ${verify.exitCode === 0 ? 'ok' : 'failed'}`);
 console.log(verify.stderr.toString().trim());
 if (verify.exitCode === 0) {
 	const zip = join(dirname(out), `RSCode-${displayVersion(product)}-${platform}-${arch}.zip`);
@@ -222,6 +245,52 @@ async function downloadBun() {
 	await Bun.$`ditto -x -k ${join(dir, 'bun.zip')} ${dir}`;
 	rmSync(join(dir, 'bun.zip'));
 	return binary;
+}
+
+// The official Electron of the VS Code tree's pin, run as Node (ELECTRON_RUN_AS_NODE) for tsserver as upstream does:
+// its V8 has pointer compression, so tsserver takes about 40% of the memory it takes on bun.
+async function downloadElectron() {
+	const pinned = { version: '43.8.13', arm64: ['electron-v43.8.13-darwin-arm64', '82ed76b2e3e1c8c670e135e081aa6e3b72015e72b3829cc88427c272e5489d5e'], x64: ['electron-v43.8.13-darwin-x64', '6a10b200799c43ef0b608e527ff42132c58c863889ff5946d735c2ba31a18904'] };
+	const upstream = JSON.parse(readFileSync(join(vscodeSrc, 'package.json'), 'utf8')).nativeBuild.target;
+	if (upstream !== pinned.version) {
+		throw new Error(`the VS Code tree pins electron ${upstream}, the pinned download is ${pinned.version}: update both`);
+	}
+	const [name, sha256] = pinned[arch];
+	const zip = join(root, 'native/target', `${name}.zip`);
+	const sha256Of = (file: string) => new Bun.CryptoHasher('sha256').update(readFileSync(file)).digest('hex');
+	if (!existsSync(zip) || sha256Of(zip) !== sha256) {
+		mkdirSync(dirname(zip), { recursive: true });
+		const response = await fetch(`https://github.com/electron/electron/releases/download/v${pinned.version}/${name}.zip`);
+		if (!response.ok) {
+			throw new Error(`${name}.zip: HTTP ${response.status}`);
+		}
+		writeFileSync(zip, Buffer.from(await response.arrayBuffer()));
+		const hash = sha256Of(zip);
+		if (hash !== sha256) {
+			rmSync(zip);
+			throw new Error(`${name}.zip has sha256 ${hash}, not the pinned ${sha256}`);
+		}
+	}
+	return zip;
+}
+
+// Node mode needs no helper apps, locales, resource packs or default app.
+async function copyElectron(target: string) {
+	const zip = await downloadElectron();
+	const staging = mkdtempSync(join(root, 'native/target/electron-'));
+	try {
+		await Bun.$`ditto -x -k ${zip} ${staging}`;
+		mkdirSync(dirname(target), { recursive: true });
+		await Bun.$`ditto --norsrc --noextattr ${join(staging, 'Electron.app')} ${target}`;
+		for (const trimmed of new Bun.Glob('**/{Electron Helper*.app,*.lproj,*.pak,default_app.asar}').scanSync({ cwd: target, onlyFiles: false })) {
+			rmSync(join(target, trimmed), { recursive: true, force: true });
+		}
+		for (const notice of ['LICENSE', 'LICENSES.chromium.html']) {
+			cpSync(join(staging, notice), join(target, 'Contents/Resources', notice));
+		}
+	} finally {
+		rmSync(staging, { recursive: true, force: true });
+	}
 }
 
 function shellQuote(value: string) {
