@@ -4,9 +4,10 @@
 # checks the extension host started from the bundled bun and activated the eager built-ins (vscode.git needs a trusted
 # workspace, so trust is off as in port/tools/linux/smoke) and that README.md activates the markdown built-ins
 # (issue 23: the bundle lacked markdown-language-features' devDependency @vscode/hubrpc) and that the html, css and json
-# language servers load (issue 134). It also checks that the bundle includes all seven nonempty terminal shell
-# integration scripts (issue 160). It then runs port/fixtures/extensions/encoding-guess-tests with
-# files.autoGuessEncoding on. Run on the Studio.
+# language servers load (issue 134), that opening a .ts file starts tsserver on the bundled Electron as Node, with
+# pointer compression and a working IPC channel, and not on bun (the memory of bun's JavaScriptCore is twice as much).
+# It also checks that the bundle includes all seven nonempty terminal shell integration scripts (issue 160). It then
+# runs port/fixtures/extensions/encoding-guess-tests with files.autoGuessEncoding on. Run on the Studio.
 set -uo pipefail
 repo=$PWD
 source port/tools/vscode-src.sh
@@ -15,16 +16,29 @@ source port/tools/gui-lock.sh
 dir=$(mktemp -d)
 cp -R port/fixtures/workspace "$dir/workspace"
 mkdir -p "$dir/user-data/User" && echo '{"workbench.startupEditor":"none"}' >"$dir/user-data/User/settings.json"
+echo 'export const answer: number = 42;' >"$dir/workspace/smoke.ts"
 cd "$dir" || exit 1
-env -u VSCODE_GPUI_EXTENSIONS PATH=/usr/bin:/bin "$APP/Contents/MacOS/rscode" "$dir/workspace" "$dir/workspace/notes.txt" "$dir/workspace/README.md" --user-data-dir "$dir/user-data" --disable-workspace-trust >"$dir/log" 2>&1 &
+env -u VSCODE_GPUI_EXTENSIONS PATH=/usr/bin:/bin "$APP/Contents/MacOS/rscode" "$dir/workspace" "$dir/workspace/notes.txt" "$dir/workspace/README.md" "$dir/workspace/smoke.ts" --user-data-dir "$dir/user-data" --disable-workspace-trust >"$dir/log" 2>&1 &
 pid=$!
 for _ in $(seq 40); do grep -q "eager extensions activated" "$dir/log" && break; sleep 1; done
 sleep 2
 host=$(pgrep -P "$pid" | head -1)
+electron=$APP/Contents/Frameworks/Electron.app/Contents/MacOS/Electron
+code=0
+for _ in $(seq 60); do
+  tsserver=$(ps -o command= -p "$(pgrep -P "$host" | paste -sd, -)" 2>/dev/null | grep 'tsserver\.js' | head -1)
+  [[ -n $tsserver ]] && break
+  sleep 1
+done
+case $tsserver in
+  "$electron "*) ;;
+  "") echo "tsserver did not start"; code=1 ;;
+  *) echo "tsserver runs on ${tsserver%% *}, not the bundled Electron"; code=1 ;;
+esac
 echo "host: $(ps -o comm= -p "$host" 2>/dev/null)"
 kill "$pid"; wait "$pid" 2>/dev/null
 grep -E "eager extensions activated|failed|error" "$dir/log" | head -5
-grep -qE "eager extensions activated: (.*, )?vscode\.git(, |$)" "$dir/log" && code=0 || code=1
+grep -qE "eager extensions activated: (.*, )?vscode\.git(, |$)" "$dir/log" || code=1
 ! grep -q "activating .* failed" "$dir/log" || code=1
 
 # Issue 160: prepare_terminal_launch reads these from the bundle. Without the zsh scripts,
@@ -33,6 +47,12 @@ scripts=$APP/Contents/Resources/app/src/vs/workbench/contrib/terminal/common/scr
 for script in shellIntegration-{rc,profile,env,login}.zsh shellIntegration-bash.sh shellIntegration.fish shellIntegration.ps1; do
   [[ -s "$scripts/$script" ]] || { echo "missing shell integration script: $script"; code=1; }
 done
+
+[[ $(ELECTRON_RUN_AS_NODE=1 "$electron" -p process.config.variables.v8_enable_pointer_compression) == 1 ]] || { echo "the bundled Electron has no pointer compression"; code=1; }
+# The IPC channel tsserver's --useNodeIpc talks over: a child forked by bun on the bundled Electron echoes a message.
+echo "process.on('message', m => process.send(m))" >"$dir/echo.js"
+ping=$(timeout 20 "$APP/Contents/MacOS/bun" -e "const c = require('child_process').fork(process.argv[1], [], { execPath: process.argv[2], env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } }); c.on('message', m => { console.log(m); c.kill(); }); c.send('ping')" "$dir/echo.js" "$electron" 2>&1)
+[[ $ping == ping ]] || { echo "no IPC echo from the bundled Electron: $ping"; code=1; }
 
 # Issue 134: the language servers resolve their packages from server/node_modules. --no-install: bun would fetch a
 # missing package from npm instead. A server that loads exits 1 with no output at the end of stdin; 124 is a hang.

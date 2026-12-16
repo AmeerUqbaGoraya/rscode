@@ -1,0 +1,21 @@
+diff --git a/extensions/typescript-language-features/out/tsServer/serverProcess.electron.js b/extensions/typescript-language-features/out/tsServer/serverProcess.electron.js
+index 172a91d..f6cb0a2 100644
+--- a/extensions/typescript-language-features/out/tsServer/serverProcess.electron.js
++++ b/extensions/typescript-language-features/out/tsServer/serverProcess.electron.js
+@@ -53,6 +53,8 @@ const backslashN = Buffer.from('\n', 'utf8')[0];
+ const gracefulExitTimeout = 5000;
+ /** The most of TS Server's stderr kept to explain why it exited. A V8 out of memory report with its native stack trace takes about 7 KB. */
+ const maxStderrLength = 64 * 1024;
++const bundledElectron = path.join(path.dirname(process.execPath), '..', 'Frameworks', 'Electron.app', 'Contents', 'MacOS', 'Electron');
++const bundledNode = process.versions.bun && fs.existsSync(bundledElectron) ? bundledElectron : undefined;
+ /** A native stack frame V8 prints after a fatal error, for example ` 12: 0x10f5d7ef8 node::OOMErrorHandler(...) [...]`, with a 16-digit address and no `0x` on Windows. */
+ const nativeStackFrame = /^[ \t]*\d+: (?:0x[\da-f]+|[\da-f]{16}) .*(?:\r?\n|$)/gim;
+ const tsServerExitRequest = {
+@@ -383,6 +385,7 @@ class ElectronServiceProcessFactory {
+                 cwd: undefined,
+                 env,
+                 execArgv,
++                execPath: bundledNode,
+                 stdio: useIpc ? ['pipe', 'pipe', 'pipe', 'ipc'] : undefined,
+             });
+         return useIpc ? new IpcChildServerProcess(childProcess, useGracefulShutdown) : new StdioChildServerProcess(childProcess, useGracefulShutdown);
