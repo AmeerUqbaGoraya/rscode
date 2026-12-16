@@ -96,3 +96,16 @@ test.skipIf(!hasJsonc)('a comment-only config reads as an empty object (needs js
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+test.skipIf(hasJsonc)('a missing jsonc-parser is logged once and reads as no config', () => {
+	const errors: unknown[][] = [];
+	const original = console.error;
+	console.error = (...args: unknown[]) => void errors.push(args);
+	try {
+		expect(readJsonc('/p/tsconfig.json')).toBeUndefined();
+		expect(readJsonc('/p/jsconfig.json')).toBeUndefined();
+	} finally {
+		console.error = original;
+	}
+	expect(errors).toEqual([['tsrs: cannot load jsonc-parser, skipping the TypeScript 7 options check']]);
+});
