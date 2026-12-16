@@ -23,6 +23,7 @@ A package is two layers. The inner one is the app folder, which `port/tools/app-
 |---|---|
 | The `rscode` binary | `cargo gc build --release -p app`, from `native/target/release` or the target triple's folder for another arch. The release profile (`native/Cargo.toml`) uses fat LTO in one codegen unit, for size: 70.3 MB on macOS arm64, 90.0 MB without it (`port/notes.md`, "Build speed"). |
 | `bun` beside the binary | The host's own bun, or for another arch the pinned release that `port/tools/package-app` downloads and checks against a SHA-256 in the script. |
+| `Electron.app` in `Contents/Frameworks` (macOS) | The pinned official Electron that `port/tools/package-app` downloads and checks against a SHA-256 in the script, without its helper apps, locales and resource packs, 242 MB with Chromium's license notices. tsserver runs on it as Node (`port/patches/extensions-typescript-language-features.patch`); the script fails when the pin differs from the VS Code tree's `nativeBuild.target`. Linux and Windows packages have none and run tsserver on bun. |
 | `product.json` | `port/tools/app-files.ts::buildProduct`: upstream's `product.json`, then `port/product.json`, then `version`, `quality`, `commit` and `date`. |
 | `out-exthost/bootstrap-exthost.js` | `port/tools/build-exthost`. |
 | `extensions/` | The built extensions folder that `VSCODE_GPUI_EXTENSIONS` names, filtered by `port/tools/shipped-files.ts::shippedBuiltins`, with `port/patches/extensions-*.patch` applied to the copy. |
@@ -45,11 +46,12 @@ The binary finds the app folder by its position: `app/src/product.rs::BUNDLED_AP
 All of it is in `port/tools/package-app`, in this order. The order is the contract: each step seals what the earlier ones wrote.
 
 1. Sign every Mach-O in the app folder (native modules, ripgrep), with the hardened runtime and no entitlements.
-2. Sign `bun` with the entitlements `allow-jit`, `allow-unsigned-executable-memory` and `disable-library-validation`: JavaScriptCore needs the first two, and bun loads native modules signed by others.
-3. Sign the bundle, with the same entitlements.
-4. With `NOTARIZE=1`: zip, `notarytool submit --wait`, `stapler staple`.
-5. `codesign --verify --deep --strict`. Only when it passes: make the update zip and write the feed entries. The zip is made with `ditto --norsrc --noextattr`: without them it holds `._` files, other unzippers write them into the bundle, and the seal breaks ("RSCode is damaged"). The script fails when the zip holds one.
-6. `spctl -a`, as the exit code. Where Gatekeeper assessments are disabled it accepts any bundle, so the script reports "not assessed" and exits 3 instead of a pass.
+2. Sign the Mach-O files of `Electron.app` and its frameworks, with the hardened runtime and no entitlements, then `Electron.app` with the entitlements of upstream's `helper-plugin-entitlements.plist`: `allow-jit`, `allow-unsigned-executable-memory` and `disable-library-validation`.
+3. Sign `bun` with the entitlements `allow-jit`, `allow-unsigned-executable-memory` and `disable-library-validation`: JavaScriptCore needs the first two, and bun loads native modules signed by others.
+4. Sign the bundle, with the same entitlements.
+5. With `NOTARIZE=1`: zip, `notarytool submit --wait`, `stapler staple`.
+6. `codesign --verify --deep --strict`. Only when it passes: make the update zip and write the feed entries. The zip is made with `ditto --norsrc --noextattr`: without them it holds `._` files, other unzippers write them into the bundle, and the seal breaks ("RSCode is damaged"). The script fails when the zip holds one.
+7. `spctl -a`, as the exit code. Where Gatekeeper assessments are disabled it accepts any bundle, so the script reports "not assessed" and exits 3 instead of a pass.
 
 What it needs, by name. No private key and no password is in the repository; `port/notes.md`, "Signing", names the identity and its Team ID:
 
