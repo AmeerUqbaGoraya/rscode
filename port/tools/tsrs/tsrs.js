@@ -89,7 +89,6 @@ exports.create = function (pluginManager, lazyClientHost) {
 		return !!found;
 	};
 	const rootPaths = () => (vscode.workspace.workspaceFolders ?? []).map(folder => folder.uri.fsPath);
-	if (keepsTsserver(rootPaths())) return undefined;
 
 	let disposed = false;
 	let client;
